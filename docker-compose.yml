@@ -1,0 +1,17 @@
+services:
+  disk-backup:
+    build: .
+    image: disk-incremental-backup:1.0
+    container_name: disk-backup
+    ports:
+      - "8000:8000"
+    environment:
+      # 定长磁盘总块数（每块 4 KiB）。默认 256 MiB 盘。
+      DISK_TOTAL_BLOCKS: "65536"
+      BACKUP_DB_PATH: "/data/backup.db"
+    volumes:
+      - backup-data:/data
+    restart: unless-stopped
+
+volumes:
+  backup-data:
