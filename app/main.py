@@ -1,8 +1,9 @@
-"""FastAPI 入口：单盘 4 KiB 块写盘 + 单轮增量备份 API。"""
+"""FastAPI 入口：单盘 4 KiB 块写盘 + 单轮增量备份 API + NBD 导出。"""
 
 from __future__ import annotations
 
 import base64
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from . import config
 from .db import ABANDONED, CONFIRMED, OPEN, BackupDB, BackupError
+from .nbd import NBDExportServer
 
 
 class FetchRequest(BaseModel):
@@ -25,22 +27,37 @@ class BlockNosResponse(BaseModel):
     blocks: list[dict]
 
 
-def create_app(db: Optional[BackupDB] = None) -> FastAPI:
+def create_app(db: Optional[BackupDB] = None, *, start_nbd: bool = False) -> FastAPI:
+    db_obj: BackupDB = db or BackupDB()
+    nbd_state: dict[str, Optional[NBDExportServer]] = {"server": None}
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_nbd and config.nbd_enabled():
+            server = NBDExportServer(db_obj, config.nbd_host(), config.nbd_port()).start()
+            nbd_state["server"] = server
+        try:
+            yield
+        finally:
+            server = nbd_state["server"]
+            if server is not None:
+                server.stop()
+                nbd_state["server"] = None
+
     app = FastAPI(
         title="单盘增量备份 API",
-        version="1.0.0",
+        version="1.1.0",
         description=(
-            "定长磁盘（初始全零，4 KiB 块）+ 单轮增量备份。"
+            "定长磁盘（初始全零，4 KiB 块）+ 单轮增量备份 + 标准 NBD 导出。"
             "备份期间照常写盘，服务端按 COW 每块最多留存一份旧内容。"
         ),
+        lifespan=lifespan,
     )
-    app.state.db = db or BackupDB()
+    app.state.db = db_obj
 
     @app.exception_handler(BackupError)
     async def _backup_error_handler(_: Request, exc: BackupError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-
-    db_obj: BackupDB = app.state.db
 
     # ------------------------------------------------------------- 盘面相关
     @app.get("/health")
@@ -50,6 +67,25 @@ def create_app(db: Optional[BackupDB] = None) -> FastAPI:
     @app.get("/disk/info")
     def disk_info() -> dict:
         return db_obj.status()
+
+    @app.get("/nbd/info")
+    def nbd_info() -> dict:
+        """NBD 导出参数：监听地址、导出名、扇区粒度、单次上限、支持的命令。"""
+        server = nbd_state["server"]
+        if server is not None:
+            return server.info()
+        base = {
+            "enabled": config.nbd_enabled(),
+            "export_name": "disk",
+            "size_bytes": db_obj.meta()["total_blocks"] * config.BLOCK_SIZE,
+            "sector_size": config.SECTOR_SIZE,
+            "max_transfer_bytes": config.MAX_TRANSFER,
+            "commands": ["READ", "WRITE", "FLUSH"],
+        }
+        if base["enabled"]:
+            base["listen_host"] = config.nbd_host()
+            base["listen_port"] = config.nbd_port()
+        return base
 
     @app.put("/disk/blocks/{block_no}")
     async def write_block(block_no: int, request: Request) -> dict:
@@ -114,4 +150,4 @@ def create_app(db: Optional[BackupDB] = None) -> FastAPI:
     return app
 
 
-app = create_app()
+app = create_app(start_nbd=True)

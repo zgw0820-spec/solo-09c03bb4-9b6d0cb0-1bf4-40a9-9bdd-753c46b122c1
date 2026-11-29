@@ -183,6 +183,55 @@ class BackupDB:
         return ids
 
     # ------------------------------------------------------------------ 写盘
+    def _write_block_locked(self, block_no: int, data: bytes, open_id: Optional[int]) -> None:
+        """在已持有事务/锁的前提下写一个 4 KiB 块，含 COW 与脏集维护。
+
+        调用方必须已经开启事务；`open_id` 为该事务里查到的 open 轮次。
+        """
+        if open_id is not None:
+            in_round = self.conn.execute(
+                "SELECT 1 FROM round_blocks WHERE round_id = ? AND block_no = ?",
+                (open_id, block_no),
+            ).fetchone()
+            if in_round is not None:
+                # 轮内块首次被写：留存旧内容（每块最多一份，之后不再覆盖）。
+                retained = self.conn.execute(
+                    "SELECT 1 FROM retained WHERE round_id = ? AND block_no = ?",
+                    (open_id, block_no),
+                ).fetchone()
+                if retained is None:
+                    old = self.conn.execute(
+                        "SELECT data FROM disk_blocks WHERE block_no = ?",
+                        (block_no,),
+                    ).fetchone()
+                    old_data = old["data"] if old is not None else b"\x00" * config.BLOCK_SIZE
+                    self.conn.execute(
+                        "INSERT INTO retained(round_id, block_no, data) VALUES (?, ?, ?)",
+                        (open_id, block_no, old_data),
+                    )
+            # 记录本期间写过的块，确认后成为下轮脏集（即使块不在本轮快照里）。
+            self.conn.execute(
+                "INSERT OR IGNORE INTO round_writes(round_id, block_no) VALUES (?, ?)",
+                (open_id, block_no),
+            )
+
+        # 更新盘面：零块直接删行，保持“缺省即零块”的不变量。
+        if data == b"\x00" * config.BLOCK_SIZE:
+            self.conn.execute("DELETE FROM disk_blocks WHERE block_no = ?", (block_no,))
+        else:
+            self.conn.execute(
+                "INSERT INTO disk_blocks(block_no, data) VALUES (?, ?) "
+                "ON CONFLICT(block_no) DO UPDATE SET data = excluded.data",
+                (block_no, data),
+            )
+
+        # 全局脏集只在没有 open 轮次时直接维护；
+        # 有 open 轮次时由 confirm 时按 round_writes 重建，避免把下轮增量提前污染。
+        if open_id is None:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO dirty_blocks(block_no) VALUES (?)", (block_no,)
+            )
+
     def write_block(self, block_no: int, data: bytes) -> dict:
         """按 4 KiB 块写盘；开轮期间自动做 COW 留存。"""
         total = self.meta()["total_blocks"]
@@ -195,52 +244,95 @@ class BackupDB:
 
         with self._tx():
             open_id = self.open_round_id()
-
-            if open_id is not None:
-                in_round = self.conn.execute(
-                    "SELECT 1 FROM round_blocks WHERE round_id = ? AND block_no = ?",
-                    (open_id, block_no),
-                ).fetchone()
-                if in_round is not None:
-                    # 轮内块首次被写：留存旧内容（每块最多一份，之后不再覆盖）。
-                    retained = self.conn.execute(
-                        "SELECT 1 FROM retained WHERE round_id = ? AND block_no = ?",
-                        (open_id, block_no),
-                    ).fetchone()
-                    if retained is None:
-                        old = self.conn.execute(
-                            "SELECT data FROM disk_blocks WHERE block_no = ?",
-                            (block_no,),
-                        ).fetchone()
-                        old_data = old["data"] if old is not None else b"\x00" * config.BLOCK_SIZE
-                        self.conn.execute(
-                            "INSERT INTO retained(round_id, block_no, data) VALUES (?, ?, ?)",
-                            (open_id, block_no, old_data),
-                        )
-                # 记录本期间写过的块，确认后成为下轮脏集（即使块不在本轮快照里）。
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO round_writes(round_id, block_no) VALUES (?, ?)",
-                    (open_id, block_no),
-                )
-
-            # 更新盘面：零块直接删行，保持“缺省即零块”的不变量。
-            if data == b"\x00" * config.BLOCK_SIZE:
-                self.conn.execute("DELETE FROM disk_blocks WHERE block_no = ?", (block_no,))
-            else:
-                self.conn.execute(
-                    "INSERT INTO disk_blocks(block_no, data) VALUES (?, ?) "
-                    "ON CONFLICT(block_no) DO UPDATE SET data = excluded.data",
-                    (block_no, data),
-                )
-
-            # 全局脏集只在没有 open 轮次时直接维护；
-            # 有 open 轮次时由 confirm 时按 round_writes 重建，避免把下轮增量提前污染。
-            if open_id is None:
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO dirty_blocks(block_no) VALUES (?)", (block_no,)
-                )
+            self._write_block_locked(block_no, data, open_id)
 
         return {"block_no": block_no, "bytes": len(data)}
+
+    # ----------------------------------------------------------- 字节区间读写
+    def _check_range(self, offset: int, length: int) -> None:
+        """校验 NBD 风格的字节区间：512 对齐、单次 <= 1 MiB、不越过盘尾。"""
+        if offset < 0:
+            raise BackupError(400, f"偏移不能为负: {offset}")
+        if length < 0:
+            raise BackupError(400, f"长度不能为负: {length}")
+        if offset % config.SECTOR_SIZE or length % config.SECTOR_SIZE:
+            raise BackupError(
+                400,
+                f"偏移和长度必须按 {config.SECTOR_SIZE} 字节对齐，"
+                f"收到 offset={offset} length={length}",
+            )
+        if length > config.MAX_TRANSFER:
+            raise BackupError(
+                400, f"单次最多 {config.MAX_TRANSFER} 字节，收到 {length}"
+            )
+        total_bytes = self.meta()["total_blocks"] * config.BLOCK_SIZE
+        if offset + length > total_bytes:
+            raise BackupError(
+                400, f"区间越界: [{offset}, {offset + length})，盘大小 {total_bytes} 字节"
+            )
+
+    def write_range(self, offset: int, data: bytes) -> None:
+        """写一段字节区间（可能跨多个 4 KiB 块），整段在一个事务里生效。
+
+        先读出被覆盖块的最新内容做字节级合并，再复用整块写路径。因为读取与写入
+        都在同一把锁/同一事务内完成，同一块不同扇区的并发写会串行叠加，两次成功
+        的写入都会保留；跨块的一次写要么全生效、要么全不生效。
+        """
+        length = len(data)
+        self._check_range(offset, length)
+        if length == 0:
+            return
+
+        first_block = offset // config.BLOCK_SIZE
+        last_block = (offset + length - 1) // config.BLOCK_SIZE
+
+        with self._tx():
+            open_id = self.open_round_id()
+            for block_no in range(first_block, last_block + 1):
+                block_start = block_no * config.BLOCK_SIZE
+                # 本请求在该块内覆盖的字节范围 [seg_start, seg_end)。
+                seg_start = max(offset, block_start) - block_start
+                seg_end = min(offset + length, block_start + config.BLOCK_SIZE) - block_start
+
+                row = self.conn.execute(
+                    "SELECT data FROM disk_blocks WHERE block_no = ?", (block_no,)
+                ).fetchone()
+                old_data = row["data"] if row is not None else b"\x00" * config.BLOCK_SIZE
+                new_data = old_data[:seg_start] + data[
+                    block_start + seg_start - offset: block_start + seg_end - offset
+                ] + old_data[seg_end:]
+
+                self._write_block_locked(block_no, new_data, open_id)
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        """读一段字节区间（可能跨多个 4 KiB 块）。"""
+        self._check_range(offset, length)
+        if length == 0:
+            return b""
+
+        first_block = offset // config.BLOCK_SIZE
+        last_block = (offset + length - 1) // config.BLOCK_SIZE
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT block_no, data FROM disk_blocks "
+                "WHERE block_no BETWEEN ? AND ? ORDER BY block_no",
+                (first_block, last_block),
+            ).fetchall()
+        present = {row["block_no"]: row["data"] for row in rows}
+        buf = bytearray()
+        for block_no in range(first_block, last_block + 1):
+            buf += present.get(block_no, b"\x00" * config.BLOCK_SIZE)
+        start = offset - first_block * config.BLOCK_SIZE
+        return bytes(buf[start:start + length])
+
+    def flush(self) -> None:
+        """把已提交的写入落稳到磁盘（FLUSH 语义）。
+
+        每次写事务都以 synchronous=FULL 提交，正常情况下 WAL 已 fsync；
+        这里再主动做一次 FULL checkpoint，确保 WAL 内容进入主库文件。
+        """
+        with self._lock:
+            self.conn.execute("PRAGMA wal_checkpoint(FULL)")
 
     def read_block(self, block_no: int) -> bytes:
         total = self.meta()["total_blocks"]

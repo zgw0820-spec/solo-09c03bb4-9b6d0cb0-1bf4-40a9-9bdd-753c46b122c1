@@ -1,14 +1,18 @@
 services:
   disk-backup:
     build: .
-    image: disk-incremental-backup:1.0
+    image: disk-incremental-backup:1.1
     container_name: disk-backup
     ports:
-      - "8000:8000"
+      - "8000:8000"     # HTTP API
+      - "10809:10809"   # 标准 NBD 导出（与 HTTP 共用盘面）
     environment:
       # 定长磁盘总块数（每块 4 KiB）。默认 256 MiB 盘。
       DISK_TOTAL_BLOCKS: "65536"
       BACKUP_DB_PATH: "/data/backup.db"
+      # NBD 导出开关与监听端口（容器内固定 10809，与上面的端口映射对应）。
+      NBD_ENABLED: "1"
+      NBD_PORT: "10809"
     volumes:
       - backup-data:/data
     restart: unless-stopped
